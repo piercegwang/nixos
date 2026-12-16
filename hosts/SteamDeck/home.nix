@@ -161,9 +161,9 @@
     # godot_4
     # blender
     # libresprite
-    nodejs_22
     vscode
     code-cursor
+    nodejs_24
 
     # R stuff
     pandoc

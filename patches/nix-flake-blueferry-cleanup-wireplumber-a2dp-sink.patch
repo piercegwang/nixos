@@ -1,0 +1,237 @@
+diff --git a/README.md b/README.md
+index 442e874..e1765b9 100644
+--- a/README.md
++++ b/README.md
+@@ -84,6 +84,20 @@ blueferry = {
+ `inputs.nixpkgs.follows = "nixpkgs"` keeps BlueFerry on the same nixpkgs as
+ your system.
+ 
++## WirePlumber phone-audio cleanup
++
++BlueFerry may install
++`~/.config/wireplumber/wireplumber.conf.d/99-blueferry-keep-phone-audio.conf`,
++which removes the local `a2dp_sink` role so iPhone audio stays on the phone.
++This packaging layer:
++
++1. Clears that fragment when the daemon stops (`stop()` + systemd `ExecStopPost`)
++2. Clears leftovers via NixOS `system.userActivationScripts` when
++   `services.blueferry.enable = false`
++
++So disabling BlueFerry on NixOS restores this machine's ability to act as a
++Bluetooth speaker. Home Manager users get (1) whenever the user service stops.
++
+ ## Use from Home Manager
+ 
+ The Home Manager module builds BlueFerry with the pkgs Home Manager is
+diff --git a/module.nix b/module.nix
+index 1f7f380..65c83a5 100644
+--- a/module.nix
++++ b/module.nix
+@@ -10,10 +10,28 @@ let
+   inherit (lib)
+     mkEnableOption
+     mkIf
++    mkMerge
+     mkOption
+     mkPackageOption
+     types
+     ;
++
++  # When BlueFerry is disabled/uninstalled, any leftover WirePlumber fragment
++  # from a previous enablement keeps override.bluez5.roles without a2dp_sink.
++  wireplumberCleanupScript = ''
++    confdir="''${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d"
++    removed=0
++    for name in 99-blueferry-keep-phone-audio.conf 90-blueferry-keep-phone-audio.conf; do
++      path="$confdir/$name"
++      if [ -e "$path" ] || [ -L "$path" ]; then
++        rm -f -- "$path"
++        removed=1
++      fi
++    done
++    if [ "$removed" = 1 ]; then
++      systemctl --user --no-block try-restart wireplumber.service >/dev/null 2>&1 || true
++    fi
++  '';
+ in
+ {
+   options.services.blueferry = {
+@@ -45,50 +63,60 @@ in
+     };
+   };
+ 
+-  config = mkIf cfg.enable (
+-    let
+-      blueferry = cfg.package.override {
+-        withGtk = cfg.withGtk;
+-        withQt = cfg.withQt;
+-      };
+-      bluezPkg = config.hardware.bluetooth.package;
+-      disabledPlugins = config.hardware.bluetooth.disabledPlugins;
+-      bluetoothArgs = [
+-        "-f"
+-        "/etc/bluetooth/main.conf"
+-        "-E"
+-      ]
+-      ++ lib.optional (builtins.length disabledPlugins > 0)
+-        "--noplugin=${lib.concatStringsSep "," disabledPlugins}";
+-    in
+-    {
+-      assertions = [
+-        {
+-          assertion = config.hardware.bluetooth.enable;
+-          message = "services.blueferry requires hardware.bluetooth.enable = true";
+-        }
+-      ];
++  config = mkMerge [
++    (mkIf cfg.enable (
++      let
++        blueferry = cfg.package.override {
++          withGtk = cfg.withGtk;
++          withQt = cfg.withQt;
++        };
++        bluezPkg = config.hardware.bluetooth.package;
++        disabledPlugins = config.hardware.bluetooth.disabledPlugins;
++        bluetoothArgs = [
++          "-f"
++          "/etc/bluetooth/main.conf"
++          "-E"
++        ]
++        ++ lib.optional (builtins.length disabledPlugins > 0)
++          "--noplugin=${lib.concatStringsSep "," disabledPlugins}";
++      in
++      {
++        assertions = [
++          {
++            assertion = config.hardware.bluetooth.enable;
++            message = "services.blueferry requires hardware.bluetooth.enable = true";
++          }
++        ];
+ 
+-      environment.systemPackages = [ blueferry ];
++        environment.systemPackages = [ blueferry ];
+ 
+-      services.dbus.packages = [ blueferry ];
+-      systemd.packages = [ blueferry ];
++        services.dbus.packages = [ blueferry ];
++        systemd.packages = [ blueferry ];
+ 
+-      # Prefer enabling the user unit when the user has completed pairing
+-      # (ConditionPathExists on ~/.config/blueferry/local.env).
+-      systemd.user.services.blueferry.wantedBy = [ "default.target" ];
++        # Prefer enabling the user unit when the user has completed pairing
++        # (ConditionPathExists on ~/.config/blueferry/local.env).
++        systemd.user.services.blueferry.wantedBy = [ "default.target" ];
+ 
+-      environment.etc."polkit-1/rules.d/49-blueferry-cod.rules".source =
+-        "${blueferry}/share/polkit-1/rules.d/49-blueferry-cod.rules";
++        environment.etc."polkit-1/rules.d/49-blueferry-cod.rules".source =
++          "${blueferry}/share/polkit-1/rules.d/49-blueferry-cod.rules";
+ 
+-      systemd.services.bluetooth.serviceConfig.ExecStart = mkIf cfg.enableExperimentalBluez (
+-        lib.mkForce [
+-          ""
+-          (lib.concatStringsSep " " (
+-            [ "${bluezPkg}/libexec/bluetooth/bluetoothd" ] ++ bluetoothArgs
+-          ))
+-        ]
+-      );
+-    }
+-  );
++        systemd.services.bluetooth.serviceConfig.ExecStart = mkIf cfg.enableExperimentalBluez (
++          lib.mkForce [
++            ""
++            (lib.concatStringsSep " " (
++              [ "${bluezPkg}/libexec/bluetooth/bluetoothd" ] ++ bluetoothArgs
++            ))
++          ]
++        );
++      }
++    ))
++
++    # Always declare cleanup when the module is imported but BlueFerry is off,
++    # so `enable = false` after a prior enable restores A2DP sink.
++    (mkIf (!cfg.enable) {
++      system.userActivationScripts.blueferry-wireplumber-cleanup = {
++        text = wireplumberCleanupScript;
++      };
++    })
++  ];
+ }
+diff --git a/package.nix b/package.nix
+index 21a7bab..9da7445 100644
+--- a/package.nix
++++ b/package.nix
+@@ -102,6 +102,12 @@ py.buildPythonApplication rec {
+   dontWrapGApps = true;
+   dontWrapQtApps = true;
+ 
++  patches = [
++    # Clear phone-audio WirePlumber override on daemon stop so disable/uninstall
++    # cannot leave the machine without a2dp_sink (Bluetooth speaker role).
++    ./patches/cleanup-wireplumber-on-stop.patch
++  ];
++
+   postPatch = ''
+     # Point runtime helpers at Nix store binaries instead of /usr/bin.
+     substituteInPlace src/blueferry/backend_lifecycle.py \
+@@ -157,6 +163,13 @@ py.buildPythonApplication rec {
+       $out/lib/systemd/system/blueferry-btmgmt-set-class@.service
+     install -Dm755 systemd/blueferry-set-cod \
+       $out/lib/blueferry/blueferry-set-cod
++    install -Dm755 ${./scripts/cleanup-wireplumber-phone-audio.sh} \
++      $out/lib/blueferry/cleanup-wireplumber-phone-audio
++    # Belt-and-suspenders: even if Python stop() does not run (kill -9,
++    # package removal mid-flight), drop the owned WirePlumber fragment.
++    printf '\n# Installed by nix-flake-blueferry: restore A2DP sink after BlueFerry exits.\nExecStopPost=%s\n' \
++      "$out/lib/blueferry/cleanup-wireplumber-phone-audio" \
++      >> $out/lib/systemd/user/blueferry.service
+     install -Dm644 systemd/49-blueferry-cod.rules \
+       $out/share/polkit-1/rules.d/49-blueferry-cod.rules
+ 
+diff --git a/patches/cleanup-wireplumber-on-stop.patch b/patches/cleanup-wireplumber-on-stop.patch
+new file mode 100644
+index 0000000..236f1db
+--- /dev/null
++++ b/patches/cleanup-wireplumber-on-stop.patch
+@@ -0,0 +1,13 @@
++--- a/src/blueferry/daemon.py
+++++ b/src/blueferry/daemon.py
++@@ -841,6 +841,10 @@
++ 
++     def stop(self) -> None:
++         log.info("=== BlueFerry stopping ===")
+++        try:
+++            self.phone_audio.reconcile(enabled=False)
+++        except Exception:
+++            log.debug("could not clear WirePlumber phone-audio policy", exc_info=True)
++         owner_match, self._bluez_owner_match = self._bluez_owner_match, None
++         if owner_match is not None:
++             try:
+diff --git a/scripts/cleanup-wireplumber-phone-audio.sh b/scripts/cleanup-wireplumber-phone-audio.sh
+new file mode 100755
+index 0000000..957f1b2
+--- /dev/null
++++ b/scripts/cleanup-wireplumber-phone-audio.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++# Remove BlueFerry's owned WirePlumber phone-audio fragments and reload
++# WirePlumber when anything changed. Safe to run when BlueFerry is disabled:
++# leftover fragments otherwise keep override.bluez5.roles without a2dp_sink,
++# so this machine cannot act as a Bluetooth A2DP speaker.
++set -euo pipefail
++
++confdir="${XDG_CONFIG_HOME:-${HOME}/.config}/wireplumber/wireplumber.conf.d"
++removed=0
++
++for name in 99-blueferry-keep-phone-audio.conf 90-blueferry-keep-phone-audio.conf; do
++  path="${confdir}/${name}"
++  if [[ -e ${path} || -L ${path} ]]; then
++    rm -f -- "${path}"
++    removed=1
++  fi
++done
++
++if [[ ${removed} -eq 1 ]]; then
++  systemctl --user --no-block try-restart wireplumber.service >/dev/null 2>&1 || true
++fi
